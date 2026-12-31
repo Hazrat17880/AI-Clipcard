@@ -66,6 +66,7 @@ function runCommand(
   });
 }
 
+
 export async function getVideoInfo(
   inputPath: string
 ): Promise<VideoInfo> {
@@ -82,10 +83,8 @@ export async function getVideoInfo(
   const output = await runCommand(ffprobePath, [
     "-v",
     "error",
-    "-select_streams",
-    "v:0",
     "-show_entries",
-    "stream=width,height:format=duration,format_name",
+    "stream=codec_type,width,height,duration:format=duration,format_name",
     "-of",
     "json",
     fullPath,
@@ -93,7 +92,11 @@ export async function getVideoInfo(
 
   const data = JSON.parse(output);
 
-  const videoStream = data.streams?.[0];
+  const videoStream = data.streams?.find(
+    (stream: { codec_type?: string }) =>
+      stream.codec_type === "video"
+  );
+
   const duration = Number(data.format?.duration);
 
   if (
@@ -111,6 +114,7 @@ export async function getVideoInfo(
     format: data.format?.format_name || "unknown",
   };
 }
+
 
 export async function extractVideoClip({
   inputPath,

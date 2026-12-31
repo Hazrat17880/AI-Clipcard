@@ -131,73 +131,112 @@ export default function CreateProjectPage() {
     }
   };
 
-  const handleCreateProject = () => {
-    if (!detailsSaved || !savedForm) {
-      setError("Please save project details first.");
-      return;
-    }
+  
+const handleCreateProject = async () => {
+  if (!detailsSaved || !savedForm) {
+    setError("Please save project details first.");
+    return;
+  }
 
-    if (sourceType === "upload" && !selectedFile) {
-      setError("Please select a video from your computer.");
-      return;
-    }
+  if (sourceType === "upload" && !selectedFile) {
+    setError("Please select a video from your computer.");
+    return;
+  }
 
-    if (sourceType === "url" && !videoUrl.trim()) {
-      setError("Please enter a video URL.");
-      return;
-    }
+  if (sourceType === "url" && !videoUrl.trim()) {
+    setError("Please enter a video URL.");
+    return;
+  }
 
-    setLoading(true);
-    setError("");
+  setLoading(true);
+  setError("");
 
-    try {
-      const id = `project-${Date.now()}`;
+  try {
+    let videoId: string | undefined;
 
-      const newProject = {
-        id,
-        ...savedForm,
-        name: savedForm.name.trim(),
-        description: savedForm.description.trim(),
-        targetAudience: savedForm.targetAudience.trim(),
-        status: "Draft",
-        clips: 0,
-        sourceType,
-        sourceUrl: sourceType === "url" ? videoUrl.trim() : undefined,
-        sourceFileName:
-          sourceType === "upload" ? selectedFile?.name : undefined,
-        createdAt: new Date().toISOString(),
-      };
+    // Step 1: Upload actual video file
+    if (sourceType === "upload" && selectedFile) {
+      const uploadData = new FormData();
+      uploadData.append("video", selectedFile);
 
-      const stored = localStorage.getItem("clipschips-projects");
-      const existing = stored ? JSON.parse(stored) : [];
+      const uploadResponse = await fetch("/api/video/upload", {
+        method: "POST",
+        body: uploadData,
+      });
 
-      if (!Array.isArray(existing)) {
-        throw new Error("Invalid storage");
+      const uploadResult = await uploadResponse.json();
+
+      if (!uploadResponse.ok || !uploadResult.success) {
+        throw new Error(
+          uploadResult.message || "Video upload failed."
+        );
       }
 
-      localStorage.setItem(
-        "clipschips-projects",
-        JSON.stringify([...existing, newProject])
-      );
-
-      sessionStorage.setItem(
-        "clipschips-pending-upload",
-        JSON.stringify({
-          projectId: id,
-          fileName: selectedFile?.name,
-          fileSize: selectedFile?.size,
-          fileType: selectedFile?.type,
-          previewUrl: sourceType === "upload" ? previewUrl : "",
-          sourceUrl: sourceType === "url" ? videoUrl.trim() : undefined,
-        })
-      );
-
-      router.push(`/dashboard/editor/${id}`);
-    } catch {
-      setError("Unable to create project. Please try again.");
-      setLoading(false);
+      videoId = uploadResult.video.videoId;
     }
-  };
+
+    // Step 2: Create project
+    const id = `project-${Date.now()}`;
+
+    const newProject = {
+      id,
+      ...savedForm,
+      name: savedForm.name.trim(),
+      description: savedForm.description.trim(),
+      targetAudience: savedForm.targetAudience.trim(),
+      status: "Draft",
+      clips: 0,
+      sourceType,
+      sourceUrl: sourceType === "url" ? videoUrl.trim() : undefined,
+      sourceFileName:
+        sourceType === "upload" ? selectedFile?.name : undefined,
+      videoId,
+      createdAt: new Date().toISOString(),
+    };
+
+    const stored = localStorage.getItem("clipschips-projects");
+    const existing = stored ? JSON.parse(stored) : [];
+
+    if (!Array.isArray(existing)) {
+      throw new Error("Invalid project storage.");
+    }
+
+    localStorage.setItem(
+      "clipschips-projects",
+      JSON.stringify([...existing, newProject])
+    );
+
+    // Step 3: Save pending project information
+    sessionStorage.setItem(
+      "clipschips-pending-upload",
+      JSON.stringify({
+        projectId: id,
+        videoId,
+        fileName: selectedFile?.name,
+        fileSize: selectedFile?.size,
+        fileType: selectedFile?.type,
+        previewUrl: sourceType === "upload" ? previewUrl : "",
+        sourceUrl: sourceType === "url" ? videoUrl.trim() : undefined,
+      })
+    );
+
+
+    console.log("project inforamation :",)
+    // Step 4: Open editor
+    router.push(`/dashboard/editor/${id}`);
+  } catch (error) {
+    console.error("Create Project Error:", error);
+
+    setError(
+      error instanceof Error
+        ? error.message
+        : "Unable to create project. Please try again."
+    );
+
+    setLoading(false);
+  }
+};
+
 
   return (
     <div className="relative min-h-screen bg-slate-50 px-4 py-8 sm:px-6 lg:px-8">

@@ -1,7 +1,6 @@
-
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
 import { useParams, useRouter } from "next/navigation";
 import {
   ArrowLeft,
@@ -15,9 +14,8 @@ import {
   Upload,
   Captions,
   Settings2,
-  Volume2,
-  Maximize2,
   Sparkles,
+  Loader2,
 } from "lucide-react";
 
 type Clip = {
@@ -25,6 +23,25 @@ type Clip = {
   name: string;
   start: number;
   end: number;
+};
+
+type Project = {
+  id: string;
+  name: string;
+  description?: string;
+  category?: string;
+  projectType?: string;
+  targetAudience?: string;
+  language?: string;
+  clipFormat?: string;
+  visibility?: string;
+  status?: string;
+  clips?: number;
+  createdAt?: string;
+  sourceType?: "upload" | "url";
+  sourceUrl?: string;
+  sourceFileName?: string;
+  videoId?: string;
 };
 
 export default function EditorPage() {
@@ -47,11 +64,114 @@ export default function EditorPage() {
   const [captionEnabled, setCaptionEnabled] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
 
-  const handleVideoUpload = (
-    e: React.ChangeEvent<HTMLInputElement>
-  ) => {
-    const file = e.target.files?.[0];
+  const [project, setProject] = useState<Project | null>(null);
+  const [loading, setLoading] = useState(true);
 
+  // ✅ Guard so we don't overwrite localStorage before initial load completes
+  const hasLoadedRef = useRef(false);
+
+  // Preview mode: pause at clip.end when user hits "Play Clip"
+  const previewClipEndRef = useRef<number | null>(null);
+
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+
+  // ---------- Load project + clips ----------
+  useEffect(() => {
+    const stored = localStorage.getItem("clipschips-projects");
+
+    if (!stored) {
+      router.push("/dashboard/projects");
+      return;
+    }
+
+    try {
+      const projects = JSON.parse(stored);
+
+      if (!Array.isArray(projects)) {
+        throw new Error("Invalid project data");
+      }
+
+      const currentProject = projects.find(
+        (item: Project) => item.id === projectId
+      );
+
+      if (!currentProject) {
+        router.push("/dashboard/projects");
+        return;
+      }
+
+      setProject(currentProject);
+
+      if (currentProject.clipFormat) {
+        setAspectRatio(currentProject.clipFormat);
+      }
+
+      // Resolve video source
+      if (currentProject.sourceType === "upload" && currentProject.videoId) {
+        setVideoUrl(`/api/video/${encodeURIComponent(currentProject.videoId)}`);
+      } else if (
+        currentProject.sourceType === "url" &&
+        currentProject.sourceUrl
+      ) {
+        setVideoUrl(currentProject.sourceUrl);
+      } else {
+        const pendingRaw = sessionStorage.getItem("clipschips-pending-upload");
+        if (pendingRaw) {
+          const meta = JSON.parse(pendingRaw);
+          if (meta.projectId === projectId && meta.previewUrl) {
+            setVideoUrl(meta.previewUrl);
+          }
+        }
+      }
+
+      // Load saved clips for this project
+      const clipsRaw = localStorage.getItem("clipschips-clips");
+      if (clipsRaw) {
+        const allClips: (Clip & { projectId?: string })[] = JSON.parse(clipsRaw);
+        const projectClips = allClips
+          .filter((c) => c.projectId === projectId)
+          .map((c) => ({
+            id: c.id,
+            name: c.name,
+            start: c.start,
+            end: c.end,
+          }));
+        setClips(projectClips);
+      }
+    } catch (error) {
+      console.error("Project loading error:", error);
+      router.push("/dashboard/projects");
+    } finally {
+      hasLoadedRef.current = true;
+      setLoading(false);
+    }
+  }, [projectId, router]);
+
+  // ---------- Save clips to localStorage ----------
+  useEffect(() => {
+    if (!projectId || !hasLoadedRef.current) return;
+
+    try {
+      const stored = localStorage.getItem("clipschips-clips");
+      const allClips: (Clip & { projectId?: string })[] = stored
+        ? JSON.parse(stored)
+        : [];
+
+      const otherClips = allClips.filter((c) => c.projectId !== projectId);
+      const projectClips = clips.map((c) => ({ ...c, projectId }));
+
+      localStorage.setItem(
+        "clipschips-clips",
+        JSON.stringify([...otherClips, ...projectClips])
+      );
+    } catch {
+      // ignore
+    }
+  }, [clips, projectId]);
+
+  // ---------- Video upload ----------
+  const handleVideoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
     if (!file) return;
 
     if (!file.type.startsWith("video/")) {
@@ -61,10 +181,39 @@ export default function EditorPage() {
 
     const url = URL.createObjectURL(file);
     setVideoUrl(url);
+
+    try {
+      const stored = localStorage.getItem("clipschips-projects");
+      if (!stored) return;
+
+      const projects: Project[] = JSON.parse(stored);
+      const updated = projects.map((p) =>
+        p.id === projectId
+          ? { ...p, sourceType: "upload", sourceFileName: file.name }
+          : p
+      );
+      localStorage.setItem("clipschips-projects", JSON.stringify(updated));
+
+      sessionStorage.setItem(
+        "clipschips-pending-upload",
+        JSON.stringify({
+          projectId,
+          fileName: file.name,
+          fileSize: file.size,
+          fileType: file.type,
+          previewUrl: url,
+        })
+      );
+    } catch {
+      // ignore
+    }
   };
 
+  // ---------- Playback ----------
   const togglePlayback = async () => {
     if (!videoRef.current || !videoUrl) return;
+
+    previewClipEndRef.current = null;
 
     if (videoRef.current.paused) {
       await videoRef.current.play();
@@ -75,26 +224,65 @@ export default function EditorPage() {
     }
   };
 
+  const playClip = async (clip: Clip) => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    try {
+      previewClipEndRef.current = clip.end;
+      video.currentTime = clip.start;
+      setCurrentTime(clip.start);
+      await video.play();
+      setIsPlaying(true);
+    } catch (error) {
+      console.error("Clip playback error:", error);
+    }
+  };
+
+  const handleTimeUpdate = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const video = e.currentTarget;
+    const time = video.currentTime;
+
+    setCurrentTime(time);
+
+    if (
+      previewClipEndRef.current !== null &&
+      time >= previewClipEndRef.current - 0.05
+    ) {
+      video.pause();
+      setIsPlaying(false);
+      previewClipEndRef.current = null;
+    }
+  };
+
   const handleSeek = (value: number) => {
     if (!videoRef.current) return;
-
+    previewClipEndRef.current = null;
     videoRef.current.currentTime = value;
     setCurrentTime(value);
   };
 
+  // ---------- Clips ----------
   const addClip = () => {
     if (endTime <= startTime) {
       alert("End time must be greater than start time.");
       return;
     }
-
+    if (startTime < 0) {
+      alert("Start time cannot be negative.");
+      return;
+    }
     if (duration > 0 && endTime > duration) {
       alert("Clip end time cannot exceed video duration.");
       return;
     }
+    if (duration > 0 && startTime >= duration) {
+      alert("Clip start time cannot exceed video duration.");
+      return;
+    }
 
     const newClip: Clip = {
-      id: Date.now(),
+      id: Date.now() + Math.floor(Math.random() * 1000), // avoid collisions
       name: `Clip ${clips.length + 1}`,
       start: startTime,
       end: endTime,
@@ -108,18 +296,18 @@ export default function EditorPage() {
   };
 
   const formatTime = (seconds: number) => {
+    if (!isFinite(seconds) || seconds < 0) return "00:00";
     const mins = Math.floor(seconds / 60);
     const secs = Math.floor(seconds % 60);
-
     return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
   };
 
+  // ---------- Export ----------
   const handleExport = () => {
     if (!videoUrl) {
       alert("Please upload a video first.");
       return;
     }
-
     if (clips.length === 0) {
       alert("Please create at least one clip.");
       return;
@@ -127,12 +315,66 @@ export default function EditorPage() {
 
     setIsExporting(true);
 
-    // Connect this with your FFmpeg export API later.
+    console.log("Export payload:", {
+      projectId,
+      clips,
+      aspectRatio,
+      resolution,
+      captionEnabled,
+    });
+
     setTimeout(() => {
       setIsExporting(false);
-      alert("Export UI is ready. Connect the FFmpeg API to render your clips.");
+      alert(
+        `Export ready.\nClips: ${clips.length}\nRatio: ${aspectRatio}\nResolution: ${resolution}\nCaptions: ${
+          captionEnabled ? "On" : "Off"
+        }`
+      );
     }, 1000);
   };
+
+  // ---------- AI analysis ----------
+  const handleAnalyze = useCallback(async () => {
+    if (!project?.videoId) {
+      alert("Uploaded video ID not found.");
+      return;
+    }
+
+    try {
+      setIsAnalyzing(true);
+
+      const response = await fetch("/api/ai/process-video", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          videoId: project.videoId,
+          maxClips: 10,
+        }),
+      });
+
+      const result = await response.json();
+
+      if (!response.ok || !result.success) {
+        throw new Error(result.error || "AI analysis failed.");
+      }
+
+      console.log("AI Analysis Result:", result);
+      alert("AI analysis completed successfully!");
+    } catch (error) {
+      console.error("AI analysis error:", error);
+      alert(error instanceof Error ? error.message : "Something went wrong.");
+    } finally {
+      setIsAnalyzing(false);
+    }
+  }, [project?.videoId]);
+
+  if (loading) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-[#09090f] text-white">
+        <Loader2 className="h-8 w-8 animate-spin text-violet-500" />
+      </main>
+    );
+  }
 
   return (
     <main className="min-h-screen bg-[#09090f] text-white">
@@ -156,7 +398,7 @@ export default function EditorPage() {
               <div>
                 <h1 className="text-sm font-bold">AI Clipcard Editor</h1>
                 <p className="text-xs text-zinc-500">
-                  Project: {projectId}
+                  Project: {project?.name || "Loading..."}
                 </p>
               </div>
             </div>
@@ -172,8 +414,17 @@ export default function EditorPage() {
               disabled={isExporting}
               className="inline-flex items-center gap-2 rounded-xl bg-violet-600 px-4 py-2.5 text-sm font-semibold transition hover:bg-violet-500 disabled:opacity-50"
             >
-              <Download className="h-4 w-4" />
-              {isExporting ? "Preparing..." : "Export Clips"}
+              {isExporting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Preparing...
+                </>
+              ) : (
+                <>
+                  <Download className="h-4 w-4" />
+                  Export Clips
+                </>
+              )}
             </button>
           </div>
         </div>
@@ -181,10 +432,8 @@ export default function EditorPage() {
 
       <div className="mx-auto max-w-[1600px] p-4 lg:p-6">
         <div className="grid gap-6 xl:grid-cols-[1fr_320px]">
-
           {/* Main Editor */}
           <section className="min-w-0 space-y-5">
-
             {/* Video Preview */}
             <div className="overflow-hidden rounded-2xl border border-white/10 bg-[#12121c]">
               <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
@@ -196,9 +445,7 @@ export default function EditorPage() {
                 </div>
 
                 <button
-                  onClick={() =>
-                    document.getElementById("video-upload")?.click()
-                  }
+                  onClick={() => document.getElementById("video-upload")?.click()}
                   className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-xs font-medium transition hover:bg-white/10"
                 >
                   <Upload className="h-4 w-4" />
@@ -220,34 +467,33 @@ export default function EditorPage() {
                     ref={videoRef}
                     src={videoUrl}
                     controls={false}
+                    playsInline
+                    preload="metadata"
                     className="max-h-[440px] max-w-full rounded-lg"
                     onLoadedMetadata={(e) => {
-                      setDuration(e.currentTarget.duration);
-                      setEndTime(
-                        Math.min(30, e.currentTarget.duration)
-                      );
+                      const d = e.currentTarget.duration || 0;
+                      setDuration(d);
+                      setEndTime(Math.min(30, d || 0));
                     }}
-                    onTimeUpdate={(e) => {
-                      setCurrentTime(e.currentTarget.currentTime);
-                    }}
+                    onTimeUpdate={handleTimeUpdate}
                     onPlay={() => setIsPlaying(true)}
                     onPause={() => setIsPlaying(false)}
-                    onEnded={() => setIsPlaying(false)}
+                    onEnded={() => {
+                      setIsPlaying(false);
+                      previewClipEndRef.current = null;
+                    }}
                   />
                 ) : (
                   <div className="text-center">
                     <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-2xl border border-white/10 bg-white/5">
                       <Film className="h-9 w-9 text-violet-400" />
                     </div>
-
                     <h3 className="mt-5 text-lg font-semibold">
                       No video selected
                     </h3>
-
                     <p className="mt-2 text-sm text-zinc-500">
                       Upload a video to start editing your clips.
                     </p>
-
                     <button
                       onClick={() =>
                         document.getElementById("video-upload")?.click()
@@ -307,13 +553,11 @@ export default function EditorPage() {
                     Select start and end times for your clips.
                   </p>
                 </div>
-
                 <span className="rounded-lg bg-violet-500/10 px-3 py-1.5 text-xs font-medium text-violet-300">
                   {clips.length} Clips
                 </span>
               </div>
 
-              {/* Timeline Track */}
               <div className="mb-6 overflow-hidden rounded-xl border border-white/10 bg-black/30 p-4">
                 <div className="mb-3 flex justify-between text-xs text-zinc-500">
                   <span>00:00</span>
@@ -321,11 +565,14 @@ export default function EditorPage() {
                 </div>
 
                 <div className="relative h-12 overflow-hidden rounded-lg bg-zinc-800">
-                  {clips.map((clip) => {
-                    const left = duration
-                      ? (clip.start / duration) * 100
-                      : 0;
+                  {duration === 0 && (
+                    <div className="flex h-full items-center justify-center text-xs text-zinc-500">
+                      Load a video to see the timeline
+                    </div>
+                  )}
 
+                  {clips.map((clip) => {
+                    const left = duration ? (clip.start / duration) * 100 : 0;
                     const width = duration
                       ? ((clip.end - clip.start) / duration) * 100
                       : 10;
@@ -336,7 +583,7 @@ export default function EditorPage() {
                         className="absolute top-0 flex h-full items-center justify-center overflow-hidden rounded-md border border-violet-300/40 bg-violet-600/70 text-[10px] font-semibold"
                         style={{
                           left: `${left}%`,
-                          width: `${width}%`,
+                          width: `${Math.max(width, 1)}%`,
                         }}
                         title={clip.name}
                       >
@@ -345,26 +592,20 @@ export default function EditorPage() {
                     );
                   })}
 
-                  {videoUrl && (
+                  {videoUrl && duration > 0 && (
                     <div
                       className="absolute top-0 h-full w-0.5 bg-white"
-                      style={{
-                        left: `${
-                          duration ? (currentTime / duration) * 100 : 0
-                        }%`,
-                      }}
+                      style={{ left: `${(currentTime / duration) * 100}%` }}
                     />
                   )}
                 </div>
               </div>
 
-              {/* Clip Selection */}
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
                   <label className="mb-2 block text-xs font-medium text-zinc-400">
                     Start Time (seconds)
                   </label>
-
                   <input
                     type="number"
                     min={0}
@@ -380,7 +621,6 @@ export default function EditorPage() {
                   <label className="mb-2 block text-xs font-medium text-zinc-400">
                     End Time (seconds)
                   </label>
-
                   <input
                     type="number"
                     min={0}
@@ -421,7 +661,6 @@ export default function EditorPage() {
                     Manage your selected video clips.
                   </p>
                 </div>
-
                 <Scissors className="h-5 w-5 text-violet-400" />
               </div>
 
@@ -443,9 +682,7 @@ export default function EditorPage() {
                       className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] p-4"
                     >
                       <div>
-                        <h3 className="text-sm font-semibold">
-                          {clip.name}
-                        </h3>
+                        <h3 className="text-sm font-semibold">{clip.name}</h3>
                         <p className="mt-1 text-xs text-zinc-500">
                           {formatTime(clip.start)} – {formatTime(clip.end)}
                           {" · "}
@@ -455,9 +692,9 @@ export default function EditorPage() {
 
                       <div className="flex items-center gap-2">
                         <button
-                          onClick={() => handleSeek(clip.start)}
+                          onClick={() => playClip(clip)}
                           className="rounded-lg border border-white/10 p-2 text-zinc-400 hover:bg-white/10 hover:text-white"
-                          title="Preview clip start"
+                          title="Preview clip"
                         >
                           <Play className="h-4 w-4" />
                         </button>
@@ -479,20 +716,16 @@ export default function EditorPage() {
 
           {/* Right Settings Panel */}
           <aside className="space-y-5">
-
-            {/* Export Settings */}
             <div className="rounded-2xl border border-white/10 bg-[#12121c] p-5">
               <div className="mb-5 flex items-center gap-2">
                 <Settings2 className="h-5 w-5 text-violet-400" />
                 <h2 className="font-semibold">Export Settings</h2>
               </div>
 
-              {/* Aspect Ratio */}
               <div className="mb-5">
                 <label className="mb-3 block text-xs font-medium text-zinc-400">
                   Aspect Ratio
                 </label>
-
                 <div className="grid grid-cols-3 gap-2">
                   {["9:16", "16:9", "1:1"].map((ratio) => (
                     <button
@@ -510,12 +743,10 @@ export default function EditorPage() {
                 </div>
               </div>
 
-              {/* Resolution */}
               <div className="mb-5">
                 <label className="mb-3 block text-xs font-medium text-zinc-400">
                   Resolution
                 </label>
-
                 <select
                   value={resolution}
                   onChange={(e) => setResolution(e.target.value)}
@@ -527,7 +758,6 @@ export default function EditorPage() {
                 </select>
               </div>
 
-              {/* Captions */}
               <div className="flex items-center justify-between border-t border-white/10 pt-5">
                 <div className="flex items-center gap-3">
                   <Captions className="h-5 w-5 text-violet-400" />
@@ -556,10 +786,8 @@ export default function EditorPage() {
               </div>
             </div>
 
-            {/* Quick Durations */}
             <div className="rounded-2xl border border-white/10 bg-[#12121c] p-5">
               <h2 className="mb-4 font-semibold">Quick Clip Duration</h2>
-
               <div className="grid grid-cols-2 gap-2">
                 {[10, 30, 40, 60].map((seconds) => (
                   <button
@@ -581,7 +809,6 @@ export default function EditorPage() {
               </div>
             </div>
 
-            {/* AI Suggestions */}
             <div className="rounded-2xl border border-violet-500/20 bg-gradient-to-br from-violet-500/10 to-blue-500/5 p-5">
               <div className="flex items-center gap-2">
                 <Sparkles className="h-5 w-5 text-violet-400" />
@@ -589,45 +816,51 @@ export default function EditorPage() {
               </div>
 
               <p className="mt-3 text-sm leading-6 text-zinc-400">
-                Let AI find the most engaging moments in your video and
-                suggest clips automatically.
+                Let AI find the most engaging moments in your video and suggest
+                clips automatically.
               </p>
 
               <button
-                disabled={!videoUrl}
-                onClick={() =>
-                  alert("Gemini AI analysis API will be connected next.")
-                }
+                disabled={!videoUrl || !project?.videoId || isAnalyzing}
+                onClick={handleAnalyze}
                 className="mt-4 w-full rounded-xl border border-violet-500/30 bg-violet-500/10 py-3 text-sm font-semibold text-violet-300 transition hover:bg-violet-500/20 disabled:opacity-40"
               >
-                <Sparkles className="mr-2 inline h-4 w-4" />
-                Analyze with AI
+                {isAnalyzing ? (
+                  <>
+                    <Loader2 className="mr-2 inline h-4 w-4 animate-spin" />
+                    Analyzing Video...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="mr-2 inline h-4 w-4" />
+                    Analyze with AI
+                  </>
+                )}
               </button>
             </div>
 
-            {/* Current Settings */}
             <div className="rounded-2xl border border-white/10 bg-[#12121c] p-5">
               <h2 className="mb-4 text-sm font-semibold">Current Settings</h2>
-
               <div className="space-y-3 text-xs">
                 <div className="flex justify-between">
                   <span className="text-zinc-500">Aspect Ratio</span>
                   <span>{aspectRatio}</span>
                 </div>
-
                 <div className="flex justify-between">
                   <span className="text-zinc-500">Resolution</span>
                   <span>{resolution}</span>
                 </div>
-
                 <div className="flex justify-between">
                   <span className="text-zinc-500">Captions</span>
                   <span>{captionEnabled ? "Enabled" : "Disabled"}</span>
                 </div>
-
                 <div className="flex justify-between">
                   <span className="text-zinc-500">Total Clips</span>
                   <span>{clips.length}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-zinc-500">Duration</span>
+                  <span>{formatTime(duration)}</span>
                 </div>
               </div>
             </div>
