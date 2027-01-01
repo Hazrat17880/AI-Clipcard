@@ -1,8 +1,10 @@
+
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { toast } from "sonner";
 import {
   ArrowLeft,
   ArrowRight,
@@ -20,6 +22,37 @@ import ProjectDetailsModal from "@/components/dashboard/create/ProjectDetailsMod
 import ProjectSummary from "@/components/dashboard/create/projectSummary";
 import VideoSourceSection from "@/components/dashboard/create/videoSourceSection";
 
+const MAX_VIDEO_SIZE = 200 * 1024 * 1024;
+
+const ALLOWED_VIDEO_TYPES = [
+  "video/mp4",
+  "video/quicktime",
+  "video/x-msvideo",
+  "video/x-matroska",
+  "video/webm",
+  "video/mpeg",
+];
+
+function getApiErrorMessage(result: any): string {
+  if (result?.errors) {
+    return Object.entries(result.errors)
+      .map(([field, messages]) => {
+        const message = Array.isArray(messages)
+          ? messages.join(", ")
+          : String(messages);
+
+        return `${field}: ${message}`;
+      })
+      .join(" | ");
+  }
+
+  if (typeof result?.message === "string") {
+    return result.message;
+  }
+
+  return "Unable to create project. Please try again.";
+}
+
 export default function CreateProjectPage() {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -35,15 +68,36 @@ export default function CreateProjectPage() {
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState("");
+
   const [sourceType, setSourceType] = useState<SourceType>("upload");
   const [videoUrl, setVideoUrl] = useState("");
 
-  const updateField = (field: keyof ProjectForm, value: string) => {
-    setForm((prev) => ({ ...prev, [field]: value }));
+  // ---------- Cleanup preview URL ----------
+  useEffect(() => {
+    return () => {
+      if (previewUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(previewUrl);
+      }
+    };
+  }, [previewUrl]);
+
+  // ---------- Update form ----------
+  const updateField = (
+    field: string | number | symbol,
+    value: string
+  ) => {
+    setForm((prev) => ({
+      ...prev,
+      [field as keyof ProjectForm]: value,
+    }));
+
     setError("");
   };
 
-  const handleSaveDetails = (e: React.FormEvent<HTMLFormElement>) => {
+  // ---------- Save project details ----------
+  const handleSaveDetails = (
+    e: React.FormEvent<HTMLFormElement>
+  ) => {
     e.preventDefault();
 
     if (!form.name.trim()) {
@@ -62,7 +116,9 @@ export default function CreateProjectPage() {
     }
 
     if (form.visibility === "organization") {
-      setError("Organization projects require an organization membership.");
+      setError(
+        "Organization projects require an organization membership."
+      );
       return;
     }
 
@@ -72,23 +128,33 @@ export default function CreateProjectPage() {
     setError("");
   };
 
+  // ---------- Edit project details ----------
   const handleEditDetails = () => {
-    if (savedForm) setForm(savedForm);
+    if (savedForm) {
+      setForm(savedForm);
+    }
+
     setShowModal(true);
   };
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // ---------- Select video ----------
+  const handleFileChange = (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
     const file = e.target.files?.[0];
 
     if (!file) return;
 
-    if (!file.type.startsWith("video/")) {
-      setError("Please select a valid video file.");
+    if (!ALLOWED_VIDEO_TYPES.includes(file.type)) {
+      setError("Unsupported video format. Please select a supported video.");
+      e.target.value = "";
       return;
     }
 
-    if (previewUrl.startsWith("blob:")) {
-      URL.revokeObjectURL(previewUrl);
+    if (file.size <= 0 || file.size > MAX_VIDEO_SIZE) {
+      setError("Video size must be greater than 0 and not exceed 200 MB.");
+      e.target.value = "";
+      return;
     }
 
     const url = URL.createObjectURL(file);
@@ -98,19 +164,19 @@ export default function CreateProjectPage() {
     setError("");
   };
 
+  // ---------- Remove video ----------
   const handleRemoveFile = () => {
-    if (previewUrl.startsWith("blob:")) {
-      URL.revokeObjectURL(previewUrl);
-    }
-
     setSelectedFile(null);
     setPreviewUrl("");
 
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
+
+    setError("");
   };
 
+  // ---------- URL preview ----------
   const handleUrlPreview = () => {
     if (!videoUrl.trim()) {
       setError("Please enter a video URL.");
@@ -118,126 +184,166 @@ export default function CreateProjectPage() {
     }
 
     try {
-      const parsed = new URL(videoUrl);
+      const parsedUrl = new URL(videoUrl.trim());
 
-      if (!["http:", "https:"].includes(parsed.protocol)) {
+      if (!["http:", "https:"].includes(parsedUrl.protocol)) {
         throw new Error("Invalid protocol");
       }
 
-      setPreviewUrl(videoUrl.trim());
+      setPreviewUrl(parsedUrl.toString());
       setError("");
     } catch {
       setError("Please enter a valid HTTP or HTTPS URL.");
     }
   };
 
-  
-const handleCreateProject = async () => {
-  if (!detailsSaved || !savedForm) {
-    setError("Please save project details first.");
-    return;
-  }
+  // ---------- Create Project ----------
+  const handleCreateProject = async () => {
+    if (!detailsSaved || !savedForm) {
+      setError("Please save project details first.");
+      return;
+    }
 
-  if (sourceType === "upload" && !selectedFile) {
-    setError("Please select a video from your computer.");
-    return;
-  }
+    if (sourceType === "upload" && !selectedFile) {
+      setError("Please select a video from your computer.");
+      return;
+    }
 
-  if (sourceType === "url" && !videoUrl.trim()) {
-    setError("Please enter a video URL.");
-    return;
-  }
+    if (sourceType === "url" && !videoUrl.trim()) {
+      setError("Please enter a video URL.");
+      return;
+    }
 
-  setLoading(true);
-  setError("");
+    setLoading(true);
+    setError("");
 
-  try {
-    let videoId: string | undefined;
+    try {
+      let source: {
+        videoId?: string;
+        fileName?: string;
+        mimeType?: string;
+        size?: number;
+        sourceUrl?: string;
+      };
 
-    // Step 1: Upload actual video file
-    if (sourceType === "upload" && selectedFile) {
-      const uploadData = new FormData();
-      uploadData.append("video", selectedFile);
+      // STEP 1: Upload video
+      if (sourceType === "upload" && selectedFile) {
+        const uploadData = new FormData();
 
-      const uploadResponse = await fetch("/api/video/upload", {
-        method: "POST",
-        body: uploadData,
-      });
+        uploadData.append("video", selectedFile);
 
-      const uploadResult = await uploadResponse.json();
+        const uploadResponse = await fetch("/api/video/upload", {
+          method: "POST",
+          body: uploadData,
+        });
 
-      if (!uploadResponse.ok || !uploadResult.success) {
-        throw new Error(
-          uploadResult.message || "Video upload failed."
-        );
+        const uploadResult = await uploadResponse.json();
+
+        if (!uploadResponse.ok || !uploadResult.success) {
+          throw new Error(
+            uploadResult.message || "Video upload failed."
+          );
+        }
+
+        if (!uploadResult.video?.videoId) {
+          throw new Error("Video ID was not returned by upload API.");
+        }
+
+        source = {
+          videoId: uploadResult.video.videoId,
+          fileName: uploadResult.video.fileName,
+          mimeType: uploadResult.video.mimeType,
+          size: uploadResult.video.size,
+        };
+      } else {
+        // STEP 1: Prepare URL
+        let parsedUrl: URL;
+
+        try {
+          parsedUrl = new URL(videoUrl.trim());
+        } catch {
+          throw new Error("Please enter a valid video URL.");
+        }
+
+        if (!["http:", "https:"].includes(parsedUrl.protocol)) {
+          throw new Error("Only HTTP and HTTPS URLs are allowed.");
+        }
+
+        source = {
+          sourceUrl: parsedUrl.toString(),
+        };
       }
 
-      videoId = uploadResult.video.videoId;
+      // STEP 2: Create project in MongoDB
+      const projectResponse = await fetch(
+        "/api/projects/create-project",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: savedForm.name.trim(),
+            description: savedForm.description?.trim() || "",
+            category: savedForm.category,
+            projectType: savedForm.projectType,
+            language: savedForm.language,
+            clipFormat: savedForm.clipFormat,
+            visibility: savedForm.visibility,
+            targetAudience: savedForm.targetAudience?.trim() || "",
+            sourceType,
+            source,
+          }),
+        }
+      );
+
+      const projectResult = await projectResponse.json();
+
+      if (!projectResponse.ok || !projectResult.success) {
+        console.error("Project API Error:", projectResult);
+
+        throw new Error(getApiErrorMessage(projectResult));
+      }
+
+      const createdProject = projectResult.project;
+
+      if (!createdProject?.id) {
+        throw new Error("Project ID was not returned by the server.");
+      }
+
+      // STEP 3: Save temporary editor metadata
+      sessionStorage.setItem(
+        "clipschips-pending-upload",
+        JSON.stringify({
+          projectId: createdProject.id,
+          videoId: source.videoId,
+          fileName: source.fileName,
+          fileSize: source.size,
+          fileType: source.mimeType,
+          previewUrl: sourceType === "upload" ? previewUrl : "",
+          sourceUrl:
+            sourceType === "url" ? source.sourceUrl : undefined,
+        })
+      );
+
+      toast.success("Project created successfully!");
+
+      // STEP 4: Navigate to editor
+      router.push(`/dashboard/editor/${createdProject.id}`);
+    } catch (error) {
+      console.error("Create Project Error:", error);
+
+      setError(
+        error instanceof Error
+          ? error.message
+          : "Unable to create project. Please try again."
+      );
+
+      setLoading(false);
     }
+  };
 
-    // Step 2: Create project
-    const id = `project-${Date.now()}`;
-
-    const newProject = {
-      id,
-      ...savedForm,
-      name: savedForm.name.trim(),
-      description: savedForm.description.trim(),
-      targetAudience: savedForm.targetAudience.trim(),
-      status: "Draft",
-      clips: 0,
-      sourceType,
-      sourceUrl: sourceType === "url" ? videoUrl.trim() : undefined,
-      sourceFileName:
-        sourceType === "upload" ? selectedFile?.name : undefined,
-      videoId,
-      createdAt: new Date().toISOString(),
-    };
-
-    const stored = localStorage.getItem("clipschips-projects");
-    const existing = stored ? JSON.parse(stored) : [];
-
-    if (!Array.isArray(existing)) {
-      throw new Error("Invalid project storage.");
-    }
-
-    localStorage.setItem(
-      "clipschips-projects",
-      JSON.stringify([...existing, newProject])
-    );
-
-    // Step 3: Save pending project information
-    sessionStorage.setItem(
-      "clipschips-pending-upload",
-      JSON.stringify({
-        projectId: id,
-        videoId,
-        fileName: selectedFile?.name,
-        fileSize: selectedFile?.size,
-        fileType: selectedFile?.type,
-        previewUrl: sourceType === "upload" ? previewUrl : "",
-        sourceUrl: sourceType === "url" ? videoUrl.trim() : undefined,
-      })
-    );
-
-
-    console.log("project inforamation :",)
-    // Step 4: Open editor
-    router.push(`/dashboard/editor/${id}`);
-  } catch (error) {
-    console.error("Create Project Error:", error);
-
-    setError(
-      error instanceof Error
-        ? error.message
-        : "Unable to create project. Please try again."
-    );
-
-    setLoading(false);
-  }
-};
-
-
+  // ---------- UI ----------
   return (
     <div className="relative min-h-screen bg-slate-50 px-4 py-8 sm:px-6 lg:px-8">
       <div className="pointer-events-none absolute -right-32 -top-32 h-96 w-96 rounded-full bg-violet-200/30 blur-3xl" />

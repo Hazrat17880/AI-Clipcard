@@ -1,11 +1,14 @@
 
 import { NextRequest, NextResponse } from "next/server";
+import mongoose from "mongoose";
+import { access } from "fs/promises";
+import path from "path";
 
 import { transcribeAudio } from "@/lib/transcription";
 import { analyzeTranscript } from "@/lib/transcript-analysis";
 import { discoverClips } from "@/lib/clip-discovery";
-import { access } from "fs/promises";
-import path from "path";
+import { connectDB } from "@/lib/db/route";
+import Project from "@/lib/model/project";
 
 export const runtime = "nodejs";
 
@@ -19,12 +22,13 @@ const ALLOWED_EXTENSIONS = [
   ".mpg",
 ];
 
+
 async function getUploadedVideoPath(
   videoId: unknown
 ): Promise<string> {
   if (
     typeof videoId !== "string" ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(videoId)
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(mp4|webm|mov|avi|mkv|mpeg|mpg)$/i.test(videoId)
   ) {
     throw new Error("Invalid videoId.");
   }
@@ -35,26 +39,23 @@ async function getUploadedVideoPath(
     "uploads"
   );
 
-  for (const extension of ALLOWED_EXTENSIONS) {
-    const videoPath = path.resolve(
-      uploadDirectory,
-      `${videoId}${extension}`
-    );
+  const videoPath = path.resolve(
+    uploadDirectory,
+    videoId
+  );
 
-    if (!videoPath.startsWith(uploadDirectory + path.sep)) {
-      throw new Error("Invalid video path.");
-    }
-
-    try {
-      await access(videoPath);
-      return videoPath;
-    } catch {
-      // Try the next allowed extension.
-    }
+  if (!videoPath.startsWith(uploadDirectory + path.sep)) {
+    throw new Error("Invalid video path.");
   }
 
-  throw new Error("Uploaded video not found.");
+  try {
+    await access(videoPath);
+    return videoPath;
+  } catch {
+    throw new Error("Uploaded video not found.");
+  }
 }
+
 
 type TranscriptionResult = Awaited<
   ReturnType<typeof transcribeAudio>
@@ -89,7 +90,10 @@ type ImportantMomentWithScript = {
 };
 
 export async function POST(request: NextRequest) {
+  let projectId: string | undefined;
+
   try {
+    // Step 0: Read request body
     let body: Record<string, unknown> = {};
 
     try {
@@ -103,50 +107,106 @@ export async function POST(request: NextRequest) {
         body = parsedBody as Record<string, unknown>;
       }
     } catch {
-      body = {};
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Invalid JSON request body.",
+        },
+        { status: 400 }
+      );
     }
 
+    const videoId = body.videoId;
+
+    if (typeof videoId !== "string") {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "videoId is required.",
+        },
+        { status: 400 }
+      );
+    }
+
+    if (
+      typeof body.projectId !== "string" ||
+      !mongoose.Types.ObjectId.isValid(body.projectId)
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Valid projectId is required.",
+        },
+        { status: 400 }
+      );
+    }
+
+    projectId = body.projectId;
+
     const maxClips =
-      typeof body.maxClips === "number"
+      typeof body.maxClips === "number" &&
+      Number.isFinite(body.maxClips)
         ? Math.min(20, Math.max(1, Math.floor(body.maxClips)))
         : 10;
 
-        const videoId = body.videoId;
+    // Step 1: Find project in MongoDB
+    console.log("Step 0: Connecting to MongoDB...");
 
-if (typeof videoId !== "string") {
-  return NextResponse.json(
-    {
-      success: false,
-      message: "videoId is required.",
-    },
-    { status: 400 }
-  );
-}
+    await connectDB();
 
-    // Step 1: Transcription
-   // Step 1: Transcription
-console.log("Step 1: Starting transcription...");
+    const project = await Project.findById(projectId);
 
-const videoPath = await getUploadedVideoPath(videoId);
+    if (!project) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Project not found.",
+        },
+        { status: 404 }
+      );
+    }
 
-console.log("Processing uploaded video:", videoId);
+    if (
+      project.sourceType !== "upload" ||
+      project.source.videoId !== videoId
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Video does not belong to this project.",
+        },
+        { status: 403 }
+      );
+    }
 
-const transcription = await transcribeAudio(videoPath);
+    // Step 2: Update processing status
+    project.status = "Processing";
+    await project.save();
 
-if (
-  !transcription.transcript?.trim() ||
-  !transcription.words?.length
-) {
-  throw new Error(
-    "Transcription did not return sufficient text or timestamps."
-  );
-}
+    console.log("Project status updated to Processing.");
 
+    // Step 3: Transcription
+    console.log("Step 1: Starting transcription...");
+
+    const videoPath = await getUploadedVideoPath(videoId);
+
+    console.log("Processing uploaded video:", videoId);
+
+    const transcription = await transcribeAudio(videoPath);
+
+    if (
+      !transcription.transcript?.trim() ||
+      !transcription.words?.length
+    ) {
+      throw new Error(
+        "Transcription did not return sufficient text or timestamps."
+      );
+    }
 
     console.log("Step 1: Transcription completed.");
 
-    // Step 2: Create complete transcript chunks
-    console.log("Step 2: Building complete transcript chunks...");
+    // Step 4: Create 10-second transcript chunks
+    console.log("Step 2: Building transcript chunks...");
 
     const interval = 10;
     const timeline: TimelineSection[] = [];
@@ -187,7 +247,7 @@ if (
       `Step 2: Created ${timeline.length} transcript chunks.`
     );
 
-    // Step 3: Analyze complete transcript
+    // Step 5: Analyze complete transcript
     console.log("Step 3: Starting transcript analysis...");
 
     const analysis = await analyzeTranscript({
@@ -198,16 +258,18 @@ if (
 
     console.log("Step 3: Analysis completed.");
 
-    // Step 4: Attach exact spoken script to important moments
-    console.log("Step 4: Preparing important moments with scripts...");
+    // Step 6: Attach exact spoken scripts to important moments
+    console.log("Step 4: Preparing important moments...");
 
     const importantMoments: ImportantMomentWithScript[] =
       analysis.importantMoments.map((moment) => {
-        const momentStart =
-          Number(moment.start ?? moment.startSeconds ?? 0);
+        const momentStart = Number(
+          moment.start ?? moment.startSeconds ?? 0
+        );
 
-        const momentEnd =
-          Number(moment.end ?? moment.endSeconds ?? 0);
+        const momentEnd = Number(
+          moment.end ?? moment.endSeconds ?? 0
+        );
 
         const momentWords = transcription.words.filter(
           (word) =>
@@ -234,8 +296,8 @@ if (
         };
       });
 
-    // Step 5: Add important moments to their relevant chunks
-    console.log("Step 5: Connecting moments with transcript chunks...");
+    // Step 7: Connect important moments with timeline chunks
+    console.log("Step 5: Connecting moments with chunks...");
 
     for (const chunk of timeline) {
       chunk.importantMoments = importantMoments
@@ -253,7 +315,7 @@ if (
         }));
     }
 
-    // Step 6: Discover suggested clips
+    // Step 8: Discover suggested clips
     console.log("Step 6: Discovering suggested clips...");
 
     const discovery = discoverClips({
@@ -265,56 +327,98 @@ if (
 
     console.log("Step 6: Clip discovery completed.");
 
-    // Step 7: Return complete results
-    return NextResponse.json({
-      success: true,
-      message:
-        "Complete transcript, transcript chunks, and important moments generated successfully.",
+    // Step 9: Save AI analysis to MongoDB
+    console.log("Step 7: Saving AI analysis to MongoDB...");
 
-      transcription: {
-        // Original complete A-Z transcript
-        fullScript: transcription.transcript,
+    project.aiAnalysis = {
+      fullScript: transcription.transcript,
+      languageCode: transcription.languageCode,
+      languageVerification: transcription.languageVerification,
+      duration: transcription.duration,
+      totalChunks: timeline.length,
+      chunkDuration: interval,
+      timeline,
+      words: transcription.words,
+      segments: transcription.segments,
+      timestampWarnings: transcription.timestampWarnings,
+      mimeType: transcription.mimeType,
 
-        languageCode: transcription.languageCode,
-
-        languageVerification:
-          transcription.languageVerification,
-
-        duration: transcription.duration,
-
-        // Complete transcript divided into 10-second chunks
-        totalChunks: timeline.length,
-        chunkDuration: interval,
-        timeline,
-
-        // Word-level timestamps
-        words: transcription.words,
-
-        // Original transcription segments
-        segments: transcription.segments,
-
-        timestampWarnings:
-          transcription.timestampWarnings,
-
-        mimeType: transcription.mimeType,
-      },
-
-      // Important moments with their exact spoken scripts
       importantMoments: {
         total: importantMoments.length,
         items: importantMoments,
       },
 
-      // AI analysis result
       analysis,
-
-      // Suggested clips (actual video generation is separate)
       discovery,
 
-      generation: null,
-    });
+      analyzedAt: new Date(),
+    };
+
+    project.status = "Completed";
+
+    // Keep existing clips count until actual clips are generated.
+    await project.save();
+
+    console.log("AI analysis successfully saved to MongoDB.");
+
+    // Step 10: Return results
+    return NextResponse.json(
+      {
+        success: true,
+        message:
+          "Complete transcript and AI analysis saved successfully.",
+
+        projectId: project.id,
+
+        transcription: {
+          // fullScript: transcription.transcript,
+          // languageCode: transcription.languageCode,
+          // languageVerification:
+            // transcription.languageVerification,
+          // duration: transcription.duration,
+          // totalChunks: timeline.length,
+          // chunkDuration: interval,
+          timeline,
+          // words: transcription.words,
+          segments: transcription.segments,
+          timestampWarnings:
+            transcription.timestampWarnings,
+          mimeType: transcription.mimeType,
+        },
+
+        importantMoments: {
+          // total: importantMoments.length,
+          // items: importantMoments,
+        },
+
+        analysis,
+        discovery,
+
+        generation: null,
+      },
+      { status: 200 }
+    );
+
   } catch (error) {
     console.error("Video Processing Error:", error);
+
+    // Mark project as failed if processing fails.
+    try {
+      if (projectId) {
+        await connectDB();
+
+        await Project.findByIdAndUpdate(projectId, {
+          $set: {
+            status: "Failed",
+          },
+        });
+      }
+    } catch (statusError) {
+      console.error(
+        "Failed to update project status:",
+        statusError
+      );
+    }
 
     return NextResponse.json(
       {

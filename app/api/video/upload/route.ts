@@ -77,16 +77,16 @@ export async function POST(request: NextRequest) {
 
     await writeFile(outputPath, buffer, { flag: "wx" });
 
-    return NextResponse.json({
-      success: true,
-      message: "Video uploaded successfully.",
-      video: {
-        videoId,
-        fileName: file.name,
-        size: file.size,
-        mimeType: file.type,
-      },
-    });
+   return NextResponse.json({
+  success: true,
+  message: "Video uploaded successfully.",
+  video: {
+    videoId,
+    fileName: file.name,
+    size: file.size,
+    mimeType: file.type,
+  },
+});
   } catch (error) {
     console.error("Video Upload Error:", error);
 
